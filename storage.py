@@ -3,6 +3,9 @@ import sqlite3
 import time
 from datetime import datetime
 
+APP_ID = "clearpath"
+BACKUP_VERSION = 2
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trackers(
     id INTEGER PRIMARY KEY,
@@ -30,11 +33,22 @@ CREATE TABLE IF NOT EXISTS contacts(
     name TEXT NOT NULL,
     phone TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
+
+TABLES = {
+    "trackers": ["id", "name", "preset", "started", "best"],
+    "relapses": ["id", "tracker_id", "at", "streak", "note"],
+    "cravings": ["id", "tracker_id", "at", "intensity", "resisted"],
+    "contacts": ["id", "name", "phone"],
+}
 
 
 class Store:
-    """Local-only SQLite storage. Nothing leaves the device."""
+    """Local-only SQLite storage. Nothing leaves the device unless you export a backup."""
 
     def __init__(self, path=None):
         if path is None:
@@ -48,6 +62,19 @@ class Store:
 
     def _all(self, sql, args=()):
         return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    # settings
+    def get_setting(self, key, default=None):
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_setting(self, key, value):
+        self.db.execute(
+            "INSERT INTO settings(key, value) VALUES (?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
+        self.db.commit()
 
     # trackers
     def add_tracker(self, name, preset, started=None):
@@ -128,3 +155,49 @@ class Store:
     def delete_contact(self, cid):
         self.db.execute("DELETE FROM contacts WHERE id=?", (cid,))
         self.db.commit()
+
+    # backup
+    def export_data(self):
+        data = {"app": APP_ID, "version": BACKUP_VERSION, "exported": time.time()}
+        for table in TABLES:
+            data[table] = self._all(f"SELECT * FROM {table} ORDER BY id")
+        data["settings"] = {
+            r["key"]: r["value"] for r in self._all("SELECT key, value FROM settings")
+        }
+        return data
+
+    def import_data(self, data):
+        """Replace all data with a backup. All or nothing: a bad file changes nothing."""
+        if not isinstance(data, dict) or data.get("app") != APP_ID:
+            raise ValueError("Not a ClearPath backup")
+        rows = {}
+        for table, cols in TABLES.items():
+            items = data.get(table, [])
+            if not isinstance(items, list):
+                raise ValueError("Backup is damaged")
+            clean = []
+            for item in items:
+                if not isinstance(item, dict) or any(c not in item for c in cols if c != "note"):
+                    raise ValueError("Backup is damaged")
+                clean.append(tuple(item.get(c) for c in cols))
+            rows[table] = clean
+        settings = data.get("settings", {})
+        if not isinstance(settings, dict):
+            raise ValueError("Backup is damaged")
+        try:
+            self.db.execute("BEGIN")
+            for table, cols in TABLES.items():
+                self.db.execute(f"DELETE FROM {table}")
+                marks = ",".join("?" * len(cols))
+                self.db.executemany(
+                    f"INSERT INTO {table}({','.join(cols)}) VALUES ({marks})", rows[table]
+                )
+            self.db.execute("DELETE FROM settings")
+            self.db.executemany(
+                "INSERT INTO settings(key, value) VALUES (?,?)",
+                [(str(k), str(v)) for k, v in settings.items()],
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
