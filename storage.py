@@ -156,6 +156,13 @@ class Store:
         self.db.execute("DELETE FROM contacts WHERE id=?", (cid,))
         self.db.commit()
 
+    # reset
+    def reset_data(self):
+        """Delete all trackers, history and contacts. App settings are kept."""
+        for table in TABLES:
+            self.db.execute(f"DELETE FROM {table}")
+        self.db.commit()
+
     # backup
     def export_data(self):
         data = {"app": APP_ID, "version": BACKUP_VERSION, "exported": time.time()}
